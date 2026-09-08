@@ -1,0 +1,11 @@
+node_modules
+.next
+.git
+backups
+logs
+.wwebjs_cache
+.wwebjs_auth
+*.db
+*.log
+.env*
+

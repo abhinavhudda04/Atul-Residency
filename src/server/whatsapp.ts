@@ -69,18 +69,6 @@ function createPrismaClient() {
     }
 }
 
-function killStaleChrome() {
-    try {
-        const { execSync } = require('child_process');
-        if (process.platform === 'win32') {
-            console.log('🧹 Killing stale Chrome/Chromium processes synchronously...');
-            execSync('taskkill /F /IM chrome.exe /T 2>nul & taskkill /F /IM chromium.exe /T 2>nul', { shell: 'cmd.exe', stdio: 'ignore', windowsHide: true });
-        } else {
-            execSync('pkill -f "chrome" 2>/dev/null || true', { stdio: 'ignore' });
-        }
-    } catch (e) {}
-}
-
 function cleanSessionLock() {
     const authDir = path.join(os.homedir(), '.wwebjs_auth');
     if (fs.existsSync(authDir)) {
@@ -100,21 +88,6 @@ function cleanSessionLock() {
             console.log('🧹 Cleaned all stale session lock files across all profiles');
         } catch (e) {}
     }
-}
-
-// Wipe sessions that are older than 7 days — they cause hangs after system sleep/restart
-function clearStaleSession() {
-    const sessionPath = path.join(os.homedir(), '.wwebjs_auth', 'session-bot_v2');
-    if (!fs.existsSync(sessionPath)) return;
-    try {
-        const stat = fs.statSync(sessionPath);
-        const ageMs = Date.now() - stat.mtimeMs;
-        const ageDays = ageMs / (1000 * 60 * 60 * 24);
-        if (ageDays > 7) {
-            fs.rmSync(sessionPath, { recursive: true, force: true });
-            console.log(`🗑️ Cleared stale WhatsApp session (${ageDays.toFixed(1)} days old) — will re-pair fresh.`);
-        }
-    } catch (e) {}
 }
 
 
@@ -139,6 +112,7 @@ let botPairingCode = null;
 let botInitializing = false;
 let botInitializingTimeout = null;
 let isCronStarted = false;
+let keepAliveInterval = null;
 
 // ==================== Bot Initialization ====================
 
@@ -159,16 +133,19 @@ async function initializeBot(pairingPhone = null) {
         }
     }, 60000);
 
-    // Destroy existing client
+    // Clear any previous keep-alive timer
+    if (keepAliveInterval) {
+        clearInterval(keepAliveInterval);
+        keepAliveInterval = null;
+    }
+
+    // Destroy existing client safely
     if (botClient) {
         try { await Promise.race([botClient.destroy(), new Promise(r => setTimeout(r, 5000))]); } catch (e) {}
         botClient = null;
     }
 
-    // Kill any leftover chrome processes from crash/force-restart
-    killStaleChrome();
-
-    // Clean lock file
+    // Clean stale lock files in session directory
     cleanSessionLock();
 
     const puppeteerArgs = [
@@ -177,13 +154,18 @@ async function initializeBot(pairingPhone = null) {
         '--disable-web-security',
         '--disable-gpu',
         '--disable-blink-features=AutomationControlled',
-        '--disable-features=IsolateOrigins,site-per-process',
+        '--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints',
         '--no-first-run',
         '--no-zygote',
+        '--no-default-browser-check',
         '--disable-device-discovery-notifications',
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
+        '--disable-dev-shm-usage',
+        '--disable-accelerated-2d-canvas',
+        '--disable-ipc-flooding-protection',
+        '--memory-pressure-off',
     ];
 
     const options = {
@@ -239,6 +221,17 @@ async function initializeBot(pairingPhone = null) {
         console.log('\n✅ WHATSAPP BOT IS READY!');
         try { console.log(`Connected as: ${botClient.info.pushname} (+${botClient.info.wid.user})`); } catch (e) {}
         startAutomatedReminders();
+
+        // Keep page active: ping page evaluate every 45s to avoid tab freeze / sleep
+        if (keepAliveInterval) clearInterval(keepAliveInterval);
+        keepAliveInterval = setInterval(async () => {
+            if (!botReady || !botClient?.pupPage) return;
+            try {
+                await botClient.pupPage.evaluate(() => window?.Store?.AppState?.state || 'CONNECTED');
+            } catch (kErr) {
+                // Ignore transient eval errors
+            }
+        }, 45000);
     });
 
     botClient.on('authenticated', () => {
@@ -253,22 +246,42 @@ async function initializeBot(pairingPhone = null) {
         botQrImage = null;
         botPairingCode = null;
         botInitializing = false;
-        // Wipe bad session and restart
+        if (keepAliveInterval) {
+            clearInterval(keepAliveInterval);
+            keepAliveInterval = null;
+        }
+        // Only wipe session if WhatsApp explicitly rejected credentials
         try {
-            const sessionPath = path.join(os.homedir(), '.wwebjs_auth', 'session-bot');
+            const sessionPath = path.join(os.homedir(), '.wwebjs_auth', 'session-bot_v2');
             if (fs.existsSync(sessionPath)) fs.rmSync(sessionPath, { recursive: true, force: true });
         } catch (e) {}
         setTimeout(() => initializeBot(), 5000);
     });
 
     botClient.on('disconnected', async (reason) => {
-        console.log('❌ Bot disconnected:', reason);
+        console.log('❌ Bot disconnected. Reason:', reason);
         botReady = false;
         botQr = null;
         botQrImage = null;
         botPairingCode = null;
         botInitializing = false;
+        if (keepAliveInterval) {
+            clearInterval(keepAliveInterval);
+            keepAliveInterval = null;
+        }
         try { await botClient.destroy(); } catch (e) {}
+
+        // Only delete session if the user explicitly logged out from their mobile WhatsApp app
+        if (reason === 'LOGOUT') {
+            console.log('⚠️ Session was explicitly logged out by user. Wiping stored session...');
+            try {
+                const sessionPath = path.join(os.homedir(), '.wwebjs_auth', 'session-bot_v2');
+                if (fs.existsSync(sessionPath)) fs.rmSync(sessionPath, { recursive: true, force: true });
+            } catch (e) {}
+        } else {
+            console.log('ℹ️ Disconnection was network/socket related. Preserving session for automatic reconnect.');
+        }
+
         console.log('🔄 Restarting bot in 5s...');
         setTimeout(() => initializeBot(), 5000);
     });
@@ -450,13 +463,18 @@ app.post('/send', async (req, res) => {
     }
 });
 
-// Reset — wipe session, kill chrome, reinit fresh
+// Reset — wipe session, reinit fresh (explicit user-initiated logout)
 app.post('/logout', async (req, res) => {
-    console.log('🔄 Hard reset requested...');
+    console.log('🔄 Hard reset (logout) requested...');
     botReady = false;
     botQr = null;
     botQrImage = null;
     botPairingCode = null;
+
+    if (keepAliveInterval) {
+        clearInterval(keepAliveInterval);
+        keepAliveInterval = null;
+    }
 
     // Destroy existing client with timeout
     const oldClient = botClient;
@@ -466,20 +484,10 @@ app.post('/logout', async (req, res) => {
         try { await Promise.race([oldClient.destroy(), new Promise(r => setTimeout(r, 3000))]); } catch (e) {}
     }
 
-    // Kill leftover chrome
-    try {
-        const { execSync } = require('child_process');
-        if (process.platform === 'win32') {
-            execSync('taskkill /F /IM chrome.exe /T 2>nul & taskkill /F /IM chromium.exe /T 2>nul & exit 0', { shell: 'cmd.exe', stdio: 'ignore', windowsHide: true });
-        } else {
-            execSync('pkill -f "chrome" 2>/dev/null || true');
-        }
-    } catch (e) {}
-
     await new Promise(r => setTimeout(r, 2000));
 
-    // Wipe session files
-    const sessionPath = path.join(os.homedir(), '.wwebjs_auth', 'session-bot');
+    // Wipe session files (correct path: session-bot_v2)
+    const sessionPath = path.join(os.homedir(), '.wwebjs_auth', 'session-bot_v2');
     if (fs.existsSync(sessionPath)) {
         try { fs.rmSync(sessionPath, { recursive: true, force: true }); console.log('🗑️ Session wiped'); } catch (e) {}
     }
@@ -569,28 +577,22 @@ function startAutomatedBackups() {
 // ==================== Start Server ====================
 
 const PORT = 3001;
-let activeTunnelProcess = null;
-let heartbeatInterval = null;
+let activeTunnel = null;       // holds the localtunnel instance
+let heartbeatInterval = null;  // periodic re-registration to cloud
 
 let lastRegisteredCloudUrl = null;
 
-// Helper: Registers the tunnel URL directly to Vercel cloud API endpoint and Neon DB via Prisma
+// Helper: Registers the tunnel URL to Vercel cloud API and Neon DB
 async function registerUrlToCloud(url) {
     if (!url || !url.startsWith('http')) return;
-    if (url === lastRegisteredCloudUrl) return; // Deduplicate: only run if URL actually changes!
+    if (url === lastRegisteredCloudUrl) return; // Deduplicate
     lastRegisteredCloudUrl = url;
 
     // Keep exactly ONE active record in database
     try {
-        await prisma.activityLog.deleteMany({
-            where: { action: 'WHATSAPP_BOT_URL' }
-        });
+        await prisma.activityLog.deleteMany({ where: { action: 'WHATSAPP_BOT_URL' } });
         await prisma.activityLog.create({
-            data: {
-                action: 'WHATSAPP_BOT_URL',
-                entity: 'SYSTEM',
-                details: url
-            }
+            data: { action: 'WHATSAPP_BOT_URL', entity: 'SYSTEM', details: url }
         });
         console.log(`✅ Synced WHATSAPP_BOT_URL in database: ${url}`);
     } catch (e) {
@@ -605,175 +607,83 @@ async function registerUrlToCloud(url) {
 
     for (const domain of baseDomains) {
         const cleanDomain = domain.replace(/\/$/, '');
-        const getEndpoint = `${cleanDomain}/api/public/register-bot?url=${encodeURIComponent(url)}`;
+        const endpoint = `${cleanDomain}/api/public/register-bot?url=${encodeURIComponent(url)}`;
         try {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 6000);
-            const res = await fetch(getEndpoint, { signal: controller.signal }).finally(() => clearTimeout(timer));
+            const res = await fetch(endpoint, { signal: controller.signal }).finally(() => clearTimeout(timer));
             if (res.ok) {
-                console.log(`📡 Registered bot URL to cloud (${getEndpoint}) successfully!`);
+                console.log(`📡 Registered bot URL to cloud successfully!`);
                 break;
             }
         } catch (err) {}
     }
 }
 
+async function establishTunnel() {
+    console.log('🌐 Establishing localtunnel...');
 
-function killTunnelProcess(proc) {
+    // Close existing tunnel if any
+    if (activeTunnel) {
+        try { activeTunnel.close(); } catch (e) {}
+        activeTunnel = null;
+    }
+    if (heartbeatInterval) {
+        clearInterval(heartbeatInterval);
+        heartbeatInterval = null;
+    }
+
+    const localtunnel = require('localtunnel');
+
     try {
-        if (process.platform === 'win32') {
-            const { execSync } = require('child_process');
-            execSync('taskkill /F /IM ssh.exe /T 2>nul', { shell: 'cmd.exe', stdio: 'ignore', windowsHide: true });
-        } else if (proc) {
-            proc.kill('SIGKILL');
-        }
-    } catch (e) {}
-}
+        const tunnel = await localtunnel({ port: PORT, subdomain: 'atul-residency-bot' });
+        activeTunnel = tunnel;
+        const tunnelUrl = tunnel.url.replace(/\/$/, '');
+        console.log(`🎉 Localtunnel established: ${tunnelUrl}`);
 
-async function establishTunnel(useFallback = false) {
-    const providerHost = useFallback ? 'nokey@localhost.run' : 'serveo.net';
-    console.log(`🌐 Establishing secure SSH tunnel via ${providerHost}...`);
-    try {
-        if (activeTunnelProcess) {
-            killTunnelProcess(activeTunnelProcess);
-            activeTunnelProcess = null;
-        }
-        if (heartbeatInterval) {
-            clearInterval(heartbeatInterval);
-            heartbeatInterval = null;
-        }
+        // Save URL to file for fallback
+        try {
+            const logDir = path.join(process.cwd(), 'logs');
+            if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+            fs.writeFileSync(path.join(logDir, 'bot-tunnel-url.txt'), tunnelUrl);
+        } catch (fErr) {}
 
-        const { spawn } = require('child_process');
-        const sshArgs = useFallback ? [
-            '-T',
-            '-N',
-            '-o', 'StrictHostKeyChecking=no',
-            '-o', 'ServerAliveInterval=10',
-            '-o', 'ServerAliveCountMax=2',
-            '-o', 'ExitOnForwardFailure=yes',
-            '-R', `80:localhost:${PORT}`,
-            'nokey@localhost.run'
-        ] : [
-            '-o', 'StrictHostKeyChecking=no',
-            '-o', 'ServerAliveInterval=10',
-            '-o', 'ServerAliveCountMax=2',
-            '-R', `80:localhost:${PORT}`,
-            'serveo.net'
-        ];
+        // Register URL to cloud
+        await registerUrlToCloud(tunnelUrl);
 
-        activeTunnelProcess = spawn('ssh', sshArgs, {
-            windowsHide: true
-        });
+        // Periodic re-registration every 3 minutes to keep cloud URL fresh
+        heartbeatInterval = setInterval(() => {
+            registerUrlToCloud(tunnelUrl);
+        }, 3 * 60 * 1000);
 
-        let urlFound = false;
-        let currentTunnelUrl = '';
-
-        const handleOutput = async (data) => {
-            const output = data.toString();
-            console.log(`[Tunnel Raw]: ${output.trim()}`);
-
-            // Strictly match real tunnel domain extensions (.serveousercontent.com, .lhr.life, .lhrtunnel.link, etc.)
-            const match = output.match(/https:\/\/[a-zA-Z0-9.-]+\.(serveousercontent\.com|lhr\.life|lhrtunnel\.link|pinggy\.link|localtunnel\.me)/);
-            if (match && !urlFound) {
-                urlFound = true;
-                currentTunnelUrl = match[0].replace(/\/$/, '');
-                console.log(`🎉 Public SSH Tunnel URL Established: ${currentTunnelUrl}`);
-
-                // Save to local fallback file (using __dirname for reliable path resolution)
-                try {
-                    const projectRoot = path.resolve(__dirname, '..', '..');
-                    const logDir = path.join(projectRoot, 'logs');
-                    if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
-                    const urlFilePath = path.join(logDir, 'bot-tunnel-url.txt');
-                    fs.writeFileSync(urlFilePath, currentTunnelUrl);
-                    console.log(`✅ Saved tunnel URL to ${urlFilePath}`);
-                } catch (fErr) {
-                    console.error('⚠️ Could not write bot-tunnel-url.txt:', fErr.message);
-                }
-
-                // Register URL to cloud (Vercel) via HTTPS webhook
-                registerUrlToCloud(currentTunnelUrl);
-
-
-
-                // Start 20-second active health check
-                if (heartbeatInterval) clearInterval(heartbeatInterval);
-                let failCount = 0;
-                heartbeatInterval = setInterval(async () => {
-                    // Periodically refresh registration on Vercel
-                    registerUrlToCloud(currentTunnelUrl);
-
-                    try {
-                        const controller = new AbortController();
-                        const timeoutId = setTimeout(() => controller.abort(), 6000);
-                        const pingRes = await fetch(`${currentTunnelUrl}/status`, {
-                            headers: { 'bypass-tunnel-reminder': 'true' },
-                            signal: controller.signal
-                        }).finally(() => clearTimeout(timeoutId));
-
-                        if (pingRes.ok) {
-                            failCount = 0;
-                            console.log(`💓 Tunnel health OK (${currentTunnelUrl})`);
-                        } else {
-                            failCount++;
-                            console.warn(`⚠️ Tunnel returned HTTP ${pingRes.status} (fail count: ${failCount})`);
-                        }
-                    } catch (pingErr) {
-                        failCount++;
-                        console.warn(`⚠️ Tunnel ping failed: ${pingErr.message} (fail count: ${failCount})`);
-                    }
-
-                    if (failCount >= 2) {
-                        console.error('❌ Tunnel health check failed 2 times. Force-restarting SSH tunnel...');
-                        clearInterval(heartbeatInterval);
-                        heartbeatInterval = null;
-                        if (activeTunnelProcess) {
-                            killTunnelProcess(activeTunnelProcess);
-                            activeTunnelProcess = null;
-                        }
-                        setTimeout(establishTunnel, 2000);
-                    }
-                }, 20000);
-            }
-        };
-
-        activeTunnelProcess.stdout.on('data', handleOutput);
-        activeTunnelProcess.stderr.on('data', (data) => {
-            const errOutput = data.toString();
-            handleOutput(data);
-            if (errOutput.includes('Warning') || errOutput.includes('Pseudo-terminal')) {
-                console.log(`[Tunnel SSH]: ${errOutput.trim()}`);
-            }
-        });
-
-        activeTunnelProcess.on('close', (code) => {
-            console.log(`❌ SSH tunnel process exited with code ${code}. Reconnecting in 3 seconds...`);
+        // Auto-reconnect on close (network drops)
+        tunnel.on('close', () => {
+            console.warn('⚠️ Localtunnel closed. Reconnecting in 5s...');
             if (heartbeatInterval) clearInterval(heartbeatInterval);
             heartbeatInterval = null;
-            activeTunnelProcess = null;
-            setTimeout(establishTunnel, 3000);
+            activeTunnel = null;
+            setTimeout(establishTunnel, 5000);
         });
 
-        activeTunnelProcess.on('error', (err) => {
-            console.error('❌ SSH tunnel spawn error:', err.message);
-            activeTunnelProcess = null;
-            setTimeout(establishTunnel, 10000);
+        tunnel.on('error', (err) => {
+            console.error('❌ Localtunnel error:', err.message, '— Reconnecting in 8s...');
+            if (heartbeatInterval) clearInterval(heartbeatInterval);
+            heartbeatInterval = null;
+            activeTunnel = null;
+            setTimeout(establishTunnel, 8000);
         });
 
     } catch (err) {
-        console.error('❌ Failed to setup SSH tunnel:', err.message);
-        setTimeout(establishTunnel, 10000);
+        console.error('❌ Failed to establish localtunnel:', err.message, '— Retrying in 15s...');
+        setTimeout(establishTunnel, 15000);
     }
 }
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     console.log(`\n🟢 WhatsApp Bot Server running on port ${PORT}`);
-    
-    // Kill stale chrome on boot to prevent locks
-    killStaleChrome();
 
-    // Clear sessions older than 7 days (stale after sleep/restart)
-    clearStaleSession();
+    // Only clean lock files (no chrome kill, no session wipe)
+    cleanSessionLock();
 
     console.log('📱 Starting bot initialization...\n');
     initializeBot().catch(e => console.error('Initial bot start failed:', e.message));
@@ -784,6 +694,16 @@ app.listen(PORT, () => {
 
     startAutomatedBackups();
     establishTunnel();
+});
+
+// Prevent crash when port is already in use — just exit cleanly
+server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+        console.error(`❌ Port ${PORT} is already in use. Another bot instance is running. Exiting.`);
+        process.exit(0);
+    } else {
+        console.error('❌ Server error:', err.message);
+    }
 });
 
 process.on('unhandledRejection', (reason) => { console.warn('Unhandled rejection:', reason); });
